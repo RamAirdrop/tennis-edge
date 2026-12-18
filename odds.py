@@ -140,3 +140,17 @@ def parse_odds(data: dict | None) -> dict | None:
     a = statistics.median(p[0] for p in pairs.values())
     c = statistics.median(p[1] for p in pairs.values())
     return {"odds1": a, "odds2": c, "source": f"median of {len(pairs)} books", "books": len(pairs)}
+
+
+def describe(data) -> str:
+    """Short plain-text summary of an OddsPapi /odds answer, for troubleshooting."""
+    if not isinstance(data, dict):
+        return f"Unexpected answer type: {type(data).__name__}"
+    books = data.get("bookmakerOdds")
+    if not books:
+        return f"No bookmaker odds in the answer. Top-level fields: {', '.join(list(data)[:12]) or 'none'}"
+    parts = []
+    for slug, b in list(books.items())[:6]:
+        mk = list((b.get("markets") or {}).keys())[:8]
+        parts.append(f"{slug}: markets {', '.join(mk) or 'none'}" + (" (suspended)" if b.get("suspended") else ""))
+    return f"{len(books)} bookmakers. " + "; ".join(parts)

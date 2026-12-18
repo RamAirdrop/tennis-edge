@@ -1,7 +1,8 @@
-"""Tennis edge finder: Polymarket vs sharp bookmaker odds, paper trading only.
+"""Tennis edge finder: Polymarket prices vs a history model built from Polymarket's own results.
 
 Run:  streamlit run app.py
-Nothing here places real orders. It only reads public prices and records paper trades.
+Paper trading only. Nothing here places real orders; it reads public data and records practice bets.
+No paid API is needed.
 """
 from __future__ import annotations
 
@@ -13,31 +14,20 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
-import odds as op
+import model
+import news
 import polymarket as pm
 import store
-from edge import Settings, edge, effective_cost, expected_roi, fair_probs, hint, margin, settle_pnl
+from edge import Settings, edge, effective_cost, expected_roi, fair_probs, hint, settle_pnl
 
 st.set_page_config(page_title="Tennis edge · paper trading", page_icon="🎾", layout="wide")
 store.init()
+model.init()
+TEST = bool(os.environ.get("TE_TEST"))
 
-
-# ---------------------------------------------------------------- settings
-def secret(name: str, default: str = "") -> str:
-    try:
-        return st.secrets.get(name, os.environ.get(name, default))
-    except Exception:
-        return os.environ.get(name, default)
-
-
+# ---------------------------------------------------------------- sidebar
 with st.sidebar:
     st.header("Settings")
-    api_key = st.text_input("OddsPapi API key", value=secret("ODDSPAPI_KEY"), type="password",
-                            help="Free key from oddspapi.io (250 requests a month). Leave empty to type odds by hand.")
-    budget = st.number_input("Monthly OddsPapi request limit", 10, 100000, int(secret("ODDSPAPI_BUDGET", "250")), 10)
-    used = store.requests_this_month(op.PROVIDER)
-    st.progress(min(used / budget, 1.0), text=f"{used} of {budget} requests used this month")
-
     cats = st.multiselect("Match types", list(pm.CATEGORIES), default=list(pm.CATEGORIES))
     hours = st.slider("Show matches starting within (hours)", 1, 72, 24)
     tz_name = st.selectbox("Your time zone", ["Asia/Kolkata", "UTC", "Europe/London", "America/New_York", "Australia/Sydney"])
@@ -47,6 +37,14 @@ with st.sidebar:
     price_rng = st.slider("Allowed price range (cents)", 1, 99, (20, 90))
     max_spread_c = st.slider("Maximum bid-ask spread (cents)", 1, 20, 6)
     max_per_day = st.number_input("Maximum paper bets per day", 1, 50, 6)
+    st.divider()
+    st.subheader("History model")
+    days_back = st.number_input("Days of history on first load", 30, 365, 150, 10)
+    n_hist = model.result_count()
+    ls = model.last_sync()
+    st.caption(f"{n_hist:,} settled matches stored · last update "
+               f"{datetime.fromtimestamp(ls, ZoneInfo(tz_name)).strftime('%d %b %H:%M') if ls else 'never'}")
+    update_now = st.button("Update history now", width="stretch")
 
 S = Settings(stake=stake, min_edge=min_edge_c / 100, min_price=price_rng[0] / 100,
              max_price=price_rng[1] / 100, max_spread=max_spread_c / 100)
@@ -57,84 +55,96 @@ def local(dt: datetime | None) -> str:
     return dt.astimezone(TZ).strftime("%d %b %H:%M") if dt else "?"
 
 
-# ---------------------------------------------------------------- data
+# ---------------------------------------------------------------- daily history refresh
+def refresh_history(force: bool = False) -> None:
+    ls = model.last_sync()
+    if not force and ls and time.time() - ls < 20 * 3600 and model.result_count() > 0:
+        return
+    first = model.result_count() == 0
+    msg = (f"First run: downloading {days_back} days of settled Polymarket tennis matches. This takes a few minutes, once."
+           if first else "Daily update: adding yesterday's results…")
+    bar = st.progress(0.0, text=msg)
+    try:
+        added = model.sync(days_back=int(days_back), progress=lambda f: bar.progress(f, text=msg))
+        bar.empty()
+        st.toast(f"History updated: {added:,} new results.")
+        load_ratings.clear()
+    except Exception as e:
+        bar.empty()
+        st.warning(f"Could not update history ({e}). Using what's stored.")
+
+
+@st.cache_resource(show_spinner="Building player ratings…")
+def load_ratings(_stamp: float | None):
+    return model.load_ratings()
+
+
 @st.cache_data(ttl=90, show_spinner="Loading Polymarket tennis markets…")
 def load_matches(series: tuple[str, ...]) -> list[dict]:
     return pm.list_matches(list(series))
 
 
-def cached_fixtures() -> list[dict] | None:
-    today = datetime.now(timezone.utc).date()
-    return store.cache_get(f"oddspapi:fixtures:{today}:2", 6 * 3600)
+if not TEST:
+    refresh_history(force=update_now)
+players = load_ratings(model.last_sync())
 
 
-def sharp_for(m: dict, manual: dict, fx: list[dict] | None) -> dict | None:
-    """Fair odds for a match from typed-in odds or already-cached OddsPapi data (never spends a request)."""
+# ---------------------------------------------------------------- per-match evaluation
+def evaluate(m: dict, manual: dict) -> dict:
+    now = datetime.now(timezone.utc)
+    mins = (m["start"] - now).total_seconds() / 60 if m["start"] else None
+    pred = model.predict(players, m["p0"], m["p1"], m["start"])
     mo = manual.get(m["condition_id"])
     if mo:
-        return {"odds0": mo["odds0"], "odds1": mo["odds1"], "source": f"typed: {mo['source'] or 'manual'}",
-                "age_min": (time.time() - mo["saved_at"]) / 60}
-    if not fx:
-        return None
-    found = op.find_fixture(fx, m["p0"], m["p1"], m["start"])
-    if not found:
-        return None
-    f, o = found
-    raw = store.cache_get(f"oddspapi:odds:{f['fixtureId']}", 3 * 3600)
-    if raw is None:
-        return {"fixture": f, "orient": o}
-    with store.conn() as c:
-        row = c.execute("SELECT saved_at FROM cache WHERE key=?", (f"oddspapi:odds:{f['fixtureId']}",)).fetchone()
-    age = (time.time() - row["saved_at"]) / 60 if row else None
-    res = op.parse_odds(raw)  # cached answer only: no request spent
-    if not res:
-        return {"fixture": f, "orient": o}
-    a, b = (res["odds1"], res["odds2"]) if o == 0 else (res["odds2"], res["odds1"])
-    return {"odds0": a, "odds1": b, "source": res["source"], "age_min": age, "fixture": f, "orient": o}
+        fair0 = fair_probs(mo["odds0"], mo["odds1"])[0]
+        source = f"typed: {mo['source'] or 'odds'}"
+    else:
+        fair0 = model.fair_chance(pred, m.get("mid0"), m["series"])
+        source = "model" if pred.elo0 is not None else ("situation only" if pred.adj0 else "")
+    fair = (fair0, 1 - fair0) if fair0 is not None else None
+    if fair and not mo and pred.elo0 is None and not pred.adj0:
+        fair = None  # no history and no situation effect: nothing to say
+    s = Settings(**{**S.__dict__, "fee_rate": m["fee_rate"]})
+    h = hint((m["ask0"], m["ask1"]), fair, mins, m["spread"], s)
+    if h.signal == "NO ODDS":
+        h.reason = "Not enough history for these players yet (fewer than 5 settled matches each)."
+    return {"m": m, "pred": pred, "fair": fair, "hint": h, "mins": mins, "source": source}
 
 
-def build_table(matches: list[dict]) -> pd.DataFrame:
+def build_table(matches: list[dict]) -> tuple[pd.DataFrame, dict]:
     manual = store.manual_odds()
-    fx = cached_fixtures()
-    now = datetime.now(timezone.utc)
-    rows = []
+    rows, evals = [], {}
     for m in matches:
-        mins = (m["start"] - now).total_seconds() / 60 if m["start"] else None
-        if mins is not None and (mins > hours * 60 or mins < -180):
-            continue
-        sh = sharp_for(m, manual, fx)
-        fair = None
-        if sh and sh.get("odds0"):
-            try:
-                fair = fair_probs(sh["odds0"], sh["odds1"])
-            except ValueError:
-                fair = None
-        s = Settings(**{**S.__dict__, "fee_rate": m["fee_rate"]})
-        h = hint((m["ask0"], m["ask1"]), fair, mins, m["spread"], s)
+        if m["start"]:
+            mins = (m["start"] - datetime.now(timezone.utc)).total_seconds() / 60
+            if mins > hours * 60 or mins < -180:
+                continue
+        ev = evaluate(m, manual)
+        evals[m["condition_id"]] = ev
+        h, pred, fair = ev["hint"], ev["pred"], ev["fair"]
         side_name = m["p0"] if h.side == 0 else m["p1"] if h.side == 1 else ""
         rows.append({
-            "Signal": h.signal,
+            "Signal": h.signal.replace("NO ODDS", "NO HISTORY"),
             "Buy": side_name if h.signal in ("BUY", "WATCH") else "",
             "Edge (c)": round(h.edge * 100, 1) if h.edge is not None else None,
             "Start": local(m["start"]),
-            "In (h)": round(mins / 60, 1) if mins is not None else None,
+            "In (h)": round(ev["mins"] / 60, 1) if ev["mins"] is not None else None,
             "Match": f"{m['p0']} vs {m['p1']}",
-            "Event": m["tournament"] or m["series"].upper(),
+            "Type": m["series"].replace("-games", "").upper(),
             "Price A": m["ask0"], "Fair A": round(fair[0], 3) if fair else None,
+            "Model A": round(pred.elo0, 3) if pred.elo0 is not None else None,
             "Price B": m["ask1"], "Fair B": round(fair[1], 3) if fair else None,
             "Spread": m["spread"],
-            "Liquidity $": round(m["liquidity"]),
-            "Odds from": (sh or {}).get("source", ""),
-            "Odds age (min)": round(sh["age_min"]) if sh and sh.get("age_min") is not None else None,
+            "Flags": len(pred.flags),
             "Why": h.reason,
-            "_cid": m["condition_id"], "_mins": mins, "_edge": h.edge if h.edge is not None else -9,
+            "_cid": m["condition_id"], "_mins": ev["mins"], "_edge": h.edge if h.edge is not None else -9,
         })
     df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-    order = {"BUY": 0, "WATCH": 1, "NO ODDS": 2, "SKIP": 3, "STARTED": 4}
-    df["_o"] = df["Signal"].map(order)
-    return df.sort_values(["_o", "_edge", "_mins"], ascending=[True, False, True])
+    if not df.empty:
+        order = {"BUY": 0, "WATCH": 1, "SKIP": 2, "NO HISTORY": 3, "STARTED": 4}
+        df["_o"] = df["Signal"].map(order)
+        df = df.sort_values(["_o", "_edge", "_mins"], ascending=[True, False, True])
+    return df, evals
 
 
 def bets_today() -> int:
@@ -173,28 +183,31 @@ def settle_open() -> tuple[int, int]:
     return settled, clv_done
 
 
-# ---------------------------------------------------------------- UI
-st.title("Tennis edge finder")
-st.caption("Compares Polymarket prices with sharp bookmaker odds before each match. **Paper trading only**: no real orders are placed.")
+# ---------------------------------------------------------------- UI: matches
+def player_panel(name: str, info: dict) -> None:
+    f = info.get("form10")
+    st.markdown(f"**{name}**")
+    st.caption(" · ".join([
+        f"rating {info['rating'] or '–'}",
+        f"{info['matches']} matches in history",
+        f"{info['last3days']} in last 3 days",
+        f"last played {info['days_since']} days ago" if info["days_since"] is not None else "no recent match",
+        f"won {f*100:.0f}% of last 10" if f is not None else "no form yet",
+    ]))
+    if st.button(f"Check news: {name}", key=f"newsbtn_{name}"):
+        st.session_state[f"news_{name}"] = news.headlines(name)
+    for hl in st.session_state.get(f"news_{name}", []):
+        mark = f"⚠ {hl['warning']} · " if hl.get("warning") else ""
+        st.markdown(f"- {mark}[{hl['title']}]({hl['link']})" if hl.get("link") else f"- {hl['title']}")
+    st.caption(f"[Search news yourself]({news.search_url(name)})")
 
-tab_m, tab_t, tab_s, tab_h = st.tabs(["Matches and hints", "Paper trades", "Scorecard", "How it works"])
 
-def render_matches():
+def render_matches() -> None:
     series = tuple(pm.CATEGORIES[c] for c in cats)
-    c1, c2, c3 = st.columns([1, 1, 2])
+    c1, c2 = st.columns([1, 3])
     if c1.button("Refresh Polymarket prices", width="stretch"):
         load_matches.clear()
-    fx_cached = cached_fixtures()
-    if c2.button("Load bookmaker fixture list (1 request)", width="stretch", disabled=not api_key or fx_cached is not None,
-                 help="Needed once every 6 hours so the app can match Polymarket games to bookmaker games."):
-        try:
-            op.fixtures(api_key, budget)
-            st.rerun()
-        except Exception as e:
-            st.error(f"OddsPapi: {e}")
-    c3.write(f"Bookmaker fixture list: **{'loaded' if fx_cached else 'not loaded'}** · "
-             f"Paper bets today: **{bets_today()} / {max_per_day}**")
-
+    c2.write(f"Paper bets today: **{bets_today()} / {max_per_day}** · history: **{len(players):,} players** rated")
     if not series:
         st.info("Pick at least one match type in the sidebar.")
         return
@@ -204,7 +217,7 @@ def render_matches():
         st.error(f"Could not load Polymarket markets: {e}")
         return
     by_cid = {m["condition_id"]: m for m in matches}
-    df = build_table(matches)
+    df, evals = build_table(matches)
     if df.empty:
         st.info("No open singles matches in this window.")
         return
@@ -213,10 +226,10 @@ def render_matches():
     k = st.columns(4)
     k[0].metric("BUY hints", int(counts.get("BUY", 0)))
     k[1].metric("WATCH", int(counts.get("WATCH", 0)))
-    k[2].metric("Need odds", int(counts.get("NO ODDS", 0)))
+    k[2].metric("No history yet", int(counts.get("NO HISTORY", 0)))
     k[3].metric("Matches listed", len(df))
 
-    show = st.multiselect("Show signals", ["BUY", "WATCH", "NO ODDS", "SKIP", "STARTED"], default=["BUY", "WATCH", "NO ODDS"])
+    show = st.multiselect("Show signals", ["BUY", "WATCH", "SKIP", "NO HISTORY", "STARTED"], default=["BUY", "WATCH", "SKIP"])
     view = df[df["Signal"].isin(show)]
     st.dataframe(view.drop(columns=[c for c in view.columns if c.startswith("_")]), width="stretch", hide_index=True,
                  column_config={"Price A": st.column_config.NumberColumn(format="%.3f"),
@@ -227,62 +240,70 @@ def render_matches():
     opts = list(view["_cid"])
     if not opts:
         return
-    label = {r["_cid"]: f"{r['Signal']:7} · {r['Start']} · {r['Match']}" for _, r in view.iterrows()}
+    label = {r["_cid"]: f"{r['Signal']:10} · {r['Start']} · {r['Match']}" for _, r in view.iterrows()}
     cid = st.selectbox("Match", opts, format_func=lambda c: label[c])
-    m = by_cid[cid]
-    row = df[df["_cid"] == cid].iloc[0]
+    m, ev = by_cid[cid], evals[cid]
+    pred, h, fair = ev["pred"], ev["hint"], ev["fair"]
 
     left, right = st.columns(2)
     with left:
         st.markdown(f"**{m['p0']}** vs **{m['p1']}**  \n{m['title']}  \nStarts {local(m['start'])} · [Open on Polymarket]({m['url']})")
         st.write(f"Buy price: {m['p0']} **{m['ask0']}** · {m['p1']} **{m['ask1']}** · spread {m['spread']}")
-
-        st.markdown("**Sharp odds**")
-        fx = cached_fixtures()
-        if api_key:
-            if fx is None:
-                st.caption("Load the bookmaker fixture list first (button above).")
-            else:
-                found = op.find_fixture(fx, m["p0"], m["p1"], m["start"])
-                if not found:
-                    st.caption("This match isn't in OddsPapi's list. Type the odds in below.")
-                elif st.button("Get sharp odds for this match (1 request)"):
-                    try:
-                        res = op.match_odds(api_key, budget, found[0]["fixtureId"])
-                        st.success(f"Got odds from {res['source']}" if res else "No match-winner odds yet for this game.")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"OddsPapi: {e}")
-        with st.form(f"manual_{cid}"):
-            st.caption("Or type decimal odds from Pinnacle, Betfair Exchange or an odds-comparison site (free, no request used).")
-            a, b, src = st.columns([1, 1, 1])
-            o0 = a.number_input(m["p0"], 1.01, 100.0, 2.0, 0.01, key=f"o0_{cid}")
-            o1 = b.number_input(m["p1"], 1.01, 100.0, 2.0, 0.01, key=f"o1_{cid}")
-            source = src.text_input("Source", "Pinnacle", key=f"src_{cid}")
-            if st.form_submit_button("Save odds"):
-                store.save_manual_odds(cid, o0, o1, source)
-                st.rerun()
+        for i, name in ((0, m["p0"]), (1, m["p1"])):
+            player_panel(name, pred.info[i])
+        if st.button("Check price movement (last 12h)"):
+            try:
+                then, now_p = pm.price_move(m["token0"])
+                st.session_state[f"move_{cid}"] = (then, now_p)
+            except Exception as e:
+                st.session_state[f"move_{cid}"] = (None, None)
+                st.warning(f"Price history unavailable: {e}")
+        mv = st.session_state.get(f"move_{cid}")
+        if mv and mv[0] is not None:
+            d = mv[1] - mv[0]
+            st.write(f"{m['p0']}: {mv[0]*100:.0f}c → {mv[1]*100:.0f}c ({d*100:+.0f}c in 12h)")
+            if abs(d) >= 0.08:
+                st.caption("Big move. Historically, after a 8c+ drop the player won about 3 pts more often than the new "
+                           "price said: markets slightly overreact. Read the news before acting.")
+        with st.expander("Optional: type bookmaker odds to override the model"):
+            with st.form(f"manual_{cid}"):
+                a, b, src = st.columns(3)
+                o0 = a.number_input(m["p0"], 1.01, 100.0, 2.0, 0.01, key=f"o0_{cid}")
+                o1 = b.number_input(m["p1"], 1.01, 100.0, 2.0, 0.01, key=f"o1_{cid}")
+                source = src.text_input("Source", "Pinnacle", key=f"src_{cid}")
+                if st.form_submit_button("Save odds"):
+                    store.save_manual_odds(cid, o0, o1, source)
+                    st.rerun()
 
     with right:
-        st.markdown(f"### {row['Signal']}")
-        st.write(row["Why"])
-        if row["Fair A"] is not None and not pd.isna(row["Fair A"]):
-            fa, fb = float(row["Fair A"]), float(row["Fair B"])
+        st.markdown(f"### {h.signal.replace('NO ODDS', 'NO HISTORY')}")
+        st.write(h.reason)
+        for f in pred.flags:
+            st.warning(f)
+        if fair:
             lines = []
-            for name, fair_p, ask in ((m["p0"], fa, m["ask0"]), (m["p1"], fb, m["ask1"])):
+            for i, (name, ask) in enumerate(((m["p0"], m["ask0"]), (m["p1"], m["ask1"]))):
                 if ask:
-                    lines.append({"Player": name, "Fair chance": f"{fair_p*100:.1f}%", "Polymarket ask": f"{ask*100:.1f}c",
+                    model_p = None if pred.elo0 is None else (pred.elo0 if i == 0 else 1 - pred.elo0)
+                    lines.append({"Player": name,
+                                  "History model": f"{model_p*100:.1f}%" if model_p is not None else "–",
+                                  "Fair chance used": f"{fair[i]*100:.1f}%",
+                                  "Polymarket ask": f"{ask*100:.1f}c",
                                   "Cost incl. fee": f"{effective_cost(ask, m['fee_rate'])*100:.2f}c",
-                                  "Edge": f"{edge(fair_p, ask, m['fee_rate'])*100:+.1f}c",
-                                  "Expected return": f"{expected_roi(fair_p, ask, m['fee_rate'])*100:+.1f}%"})
+                                  "Edge": f"{edge(fair[i], ask, m['fee_rate'])*100:+.1f}c",
+                                  "Expected return": f"{expected_roi(fair[i], ask, m['fee_rate'])*100:+.1f}%"})
             st.table(pd.DataFrame(lines))
+            w = model.MODEL_WEIGHT.get(m["series"], 0.1)
+            st.caption(f"Fair chance = {w:.0%} history model + {1-w:.0%} market price, plus "
+                       f"{pred.adj0*100:+.1f} pts for rest or rust. Source: {ev['source']}.")
 
-        side = 0 if row["Buy"] == m["p0"] else 1 if row["Buy"] == m["p1"] else None
+        side = h.side
         already = store.has_open_trade(cid)
         allow_any = st.checkbox("Let me paper-buy even without a BUY hint (tracked separately as 'own pick')")
-        pick = st.radio("Player", [m["p0"], m["p1"]], index=side or 0, horizontal=True) if allow_any else (row["Buy"] or None)
-        can = (row["Signal"] == "BUY" or allow_any) and pick and not already and bets_today() < max_per_day \
-            and (row["_mins"] is None or row["_mins"] > S.min_minutes_to_start)
+        pick = st.radio("Player", [m["p0"], m["p1"]], index=side or 0, horizontal=True) if allow_any else \
+            (m["p0"] if side == 0 and h.signal == "BUY" else m["p1"] if side == 1 and h.signal == "BUY" else None)
+        can = (h.signal == "BUY" or allow_any) and pick and not already and bets_today() < max_per_day \
+            and (ev["mins"] is None or ev["mins"] > S.min_minutes_to_start)
         if already:
             st.info("You already have an open paper trade on this match.")
         elif bets_today() >= max_per_day:
@@ -298,26 +319,28 @@ def render_matches():
             if fp is None or filled < stake * 0.99:
                 st.warning("Order book too thin to fill the full stake; recording at the displayed ask.")
                 fp = ask
-            fair_p = None
-            if row["Fair A"] is not None and not pd.isna(row["Fair A"]):
-                fair_p = float(row["Fair A"]) if s_idx == 0 else float(row["Fair B"])
+            fair_p = fair[s_idx] if fair else None
             shares, fee, _ = settle_pnl(stake, fp, True, m["fee_rate"])
             store.add_trade(condition_id=cid, market_slug=m["market_slug"], title=m["title"], series=m["series"],
                             player=pick, opponent=m["p1"] if s_idx == 0 else m["p0"], side=s_idx, token_id=token,
                             start_ts=m["start"].timestamp() if m["start"] else None, stake=stake, ask=ask, fill_price=fp,
                             fair=fair_p, edge=edge(fair_p, fp, m["fee_rate"]) if fair_p else None,
-                            odds_source=row["Odds from"], fee_rate=m["fee_rate"], shares=shares, fee=fee,
-                            note="hint" if row["Signal"] == "BUY" and not allow_any else "own pick")
+                            odds_source=ev["source"], fee_rate=m["fee_rate"], shares=shares, fee=fee,
+                            note="hint" if h.signal == "BUY" and not allow_any else "own pick")
             st.success(f"Paper trade saved: {shares:.1f} shares of {pick} at {fp*100:.1f}c (fee ${fee:.2f}).")
 
 
+# ---------------------------------------------------------------- page
+st.title("Tennis edge finder")
+st.caption("Compares Polymarket prices with a history model built from Polymarket's own results. "
+           "**Paper trading only**: no real orders are placed, and no paid data is used.")
+tab_m, tab_t, tab_s, tab_h = st.tabs(["Matches and hints", "Paper trades", "Scorecard", "How it works"])
 
 with tab_m:
     render_matches()
 
 with tab_t:
-    a, b = st.columns([1, 3])
-    if a.button("Check results and closing prices", type="primary"):
+    if st.button("Check results and closing prices", type="primary"):
         with st.spinner("Checking Polymarket…"):
             n, c = settle_open()
         st.success(f"Settled {n} trade(s); recorded closing price for {c}.")
@@ -328,7 +351,7 @@ with tab_t:
         t["Placed"] = pd.to_datetime(t["created_at"], unit="s", utc=True).dt.tz_convert(TZ).dt.strftime("%d %b %H:%M")
         t["Start"] = pd.to_datetime(t["start_ts"], unit="s", utc=True).dt.tz_convert(TZ).dt.strftime("%d %b %H:%M")
         cols = ["id", "Placed", "Start", "player", "opponent", "status", "stake", "fill_price", "fair", "edge",
-                "close_price", "clv", "fee", "pnl", "note", "odds_source", "title"]
+                "close_price", "clv", "fee", "pnl", "note", "odds_source", "series", "title"]
         st.dataframe(t[cols], width="stretch", hide_index=True,
                      column_config={"fill_price": st.column_config.NumberColumn("Bought at", format="%.3f"),
                                     "fair": st.column_config.NumberColumn("Fair", format="%.3f"),
@@ -365,19 +388,19 @@ with tab_s:
         clv = t["clv"].dropna()
         k[4].metric("Average CLV", f"{clv.mean() * 100:+.2f}c" if len(clv) else "–",
                     help="Price at match start minus the price you bought at. Positive on average = you beat the market.")
-
         d = done.copy()
         d["when"] = pd.to_datetime(d["settled_at"], unit="s", utc=True).dt.tz_convert(TZ)
         st.markdown("**Profit by day**")
         st.bar_chart(d.groupby(d["when"].dt.strftime("%Y-%m-%d"))["pnl"].sum())
         st.markdown("**Profit by month**")
         st.bar_chart(d.groupby(d["when"].dt.strftime("%Y-%m"))["pnl"].sum())
-        st.markdown("**Hints vs your own picks**")
-        st.dataframe(d.groupby("note").agg(bets=("pnl", "size"), profit=("pnl", "sum"), avg_edge=("edge", "mean")).round(3))
-
+        st.markdown("**By match type and by hint vs own pick**")
+        c1, c2 = st.columns(2)
+        c1.dataframe(d.groupby("series").agg(bets=("pnl", "size"), profit=("pnl", "sum"), avg_edge=("edge", "mean")).round(3))
+        c2.dataframe(d.groupby("note").agg(bets=("pnl", "size"), profit=("pnl", "sum"), avg_edge=("edge", "mean")).round(3))
         n = len(done)
         if n < 100:
-            st.info(f"{n} settled bets so far. Results this early are mostly luck: judge the strategy after about 100 bets, "
+            st.info(f"{n} settled bets so far. Results this early are mostly luck: judge after about 100 bets, "
                     "and watch average CLV. That settles faster than profit.")
         elif clv.mean() > 0 and done["pnl"].sum() > 0:
             st.success("After 100+ bets you are beating the closing price and making money: the edge looks real.")
@@ -385,31 +408,32 @@ with tab_s:
             st.warning("After 100+ bets the edge is not showing. Do not move to real money yet.")
 
 with tab_h:
+    w = model.MODEL_WEIGHT
     st.markdown(f"""
-**What the app does**
+**Each day (automatically, the first time the app opens)**
+1. Downloads newly settled Polymarket singles matches (ATP, WTA, ITF, UTR). The first run back-fills {days_back} days.
+2. Replays every result in date order through an **Elo rating** for each player, and keeps each player's recent form,
+   matches in the last 3 days, and days since their last match.
 
-1. **Lists matches:** it reads every open singles match market on Polymarket for the types you picked, with the price to buy each player.
-2. **Gets a fair price:** from sharp bookmaker odds, either fetched from OddsPapi (Pinnacle first, then Betfair Exchange, else the median of all books) or typed in by you. It removes the bookmaker margin:
-   `fair A = (1/oddsA) / (1/oddsA + 1/oddsB)`.
-3. **Includes Polymarket's fee:** the taker fee is `shares × {S.fee_rate} × p × (1−p)`, so the real cost of one share at price p is `p + {S.fee_rate}·p·(1−p)`.
-4. **Edge** = fair chance − real cost. Example: fair 45%, ask 40c, so the fee is 1.2c, the cost is 41.2c, and the edge is **+3.8c**.
-5. **Hint:**
+**For each upcoming match**
+1. **History model:** each player's win chance from their ratings (needs 5+ settled matches per player).
+2. **Fair chance:** the market mid-price, shrunk towards the model by a weight set from the backtest:
+   ATP {w['atp']:.0%}, WTA {w['wta']:.0%}, ITF {w['itf']:.0%}, UTR {w['utr-games']:.0%}.
+   Then adjusted for rest and rust (−2.5 pts if a player hasn't played for 30+ days, +1.75 pts for a player on a run of 2+ matches in 3 days against a rested opponent).
+3. **Real cost** = ask + Polymarket's fee `{S.fee_rate}·p·(1−p)` per share.
+4. **Edge** = fair chance − real cost.
    - **BUY** when the edge is ≥ {min_edge_c:.1f}c, the price is {price_rng[0]}–{price_rng[1]}c, the spread is ≤ {max_spread_c}c and the match hasn't started.
    - **WATCH** when the edge is 1–{min_edge_c:.1f}c.
-   - **SKIP** otherwise.
-6. **Paper buy:** it simulates taking ${stake:.0f} from the live order book and stores the fill price and fee.
-7. **Settlement and CLV:** after the match it reads Polymarket's result and the price just before the start. **CLV** (closing line value) = price at start − your price. A positive average means you regularly bought before the market moved your way, the best early sign of a real edge.
+5. **Flags** (shown, never added to the edge): rust, heavy schedule, poor form, news headlines with injury or withdrawal words, big price moves.
 
-**Free odds budget**
+**What the backtest found** (8,957 settled Polymarket matches, 15 Sep – 17 Dec 2026, ratings built only from earlier results)
+- **ATP, WTA and ITF:** the market price beat the history model. Buying on model edges lost 2–20%. That's why the model weight there is only 10%, so expect very few BUY hints on these types.
+- **UTR:** the model beat the market price, so its weight is 50%. Model-edge bets returned +17% to +64%, but on only 54–256 bets in one period, and UTR spreads are often wide. Treat this as a hypothesis for paper trading to confirm, not a fact.
+- **Rust:** players with no match for 30+ days won 4.9 pts less often than their price implied (249 matches).
+- **Busy schedule:** players with 2+ matches in 3 days, against a rested opponent, won 3.5 pts more often than priced (795 matches). These are usually players who keep winning.
+- **Big price drops:** after an 8c+ fall in 12 hours, players won 2.9 pts more often than the new price implied: a slight overreaction.
 
-OddsPapi's free plan gives 250 requests a month:
-- 1 request loads the fixture list for 2 days (kept for 6 hours).
-- 1 request gets odds for one match (kept for 20 minutes).
+**After each match:** "Check results" records the winner, your profit or loss including the fee, and **CLV** (price at the start − your price).
 
-That's about 6–7 matches a day. For more matches, type odds in from Pinnacle or an odds-comparison site; typed odds use no requests.
-
-**Limits**
-- ITF and UTR matches often have no bookmaker odds and thin order books.
-- Old odds can mislead: check "Odds age" before acting.
-- This is a research tool, not financial advice.
+This is a research tool, not financial advice. Judge it after 100+ paper bets.
 """)

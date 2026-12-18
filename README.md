@@ -1,57 +1,49 @@
 # Tennis edge finder: paper trading
 
-Lists upcoming Polymarket tennis singles matches, compares each price with sharp bookmaker odds, and hints **BUY** when Polymarket is cheaper than the fair price after Polymarket's fee. You then "paper buy" to record a practice bet. **No real orders are ever placed.**
+Lists upcoming Polymarket tennis singles matches (ATP, WTA, ITF, UTR), estimates a fair win chance from a **history model built from Polymarket's own settled matches**, and hints **BUY** when Polymarket's price is cheaper than that fair chance after the fee. "Paper buy" records practice bets. **No real orders are placed, and no paid data or API key is needed.**
 
-## Run it on your computer
+## Run it
 
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-## Host it on Streamlit Community Cloud
+On Streamlit Community Cloud, set the main file to `app.py`. No secrets are needed.
 
-1. Put this folder in a GitHub repository. Leave `.streamlit/secrets.toml` out; `.gitignore` already excludes it.
-2. On share.streamlit.io, choose **New app**, pick the repository and set the main file to `app.py`.
-3. Under **App settings → Secrets**, paste:
-   ```toml
-   ODDSPAPI_KEY = "your-key"
-   ODDSPAPI_BUDGET = "250"
-   ```
-4. **Important:** Streamlit Cloud wipes local files when the app restarts or goes to sleep, and that includes `paper_trades.db`. Use **Paper trades → Download backup (CSV)** regularly, and **Restore from a backup CSV** after a restart. Running the app on your own computer avoids this.
+## How it works
 
-## Free bookmaker odds
+1. **Daily history load:** the first time the app opens each day, it downloads newly settled Polymarket singles matches. The first run back-fills 150 days (adjustable in the sidebar) and takes a few minutes.
+2. **Player ratings:** every result is replayed in date order through an Elo rating. The app also tracks each player's form (last 10 matches), matches in the last 3 days, and days since their last match.
+3. **Fair chance:** the market mid-price, shrunk towards the model by a weight per match type (set from the backtest), plus small adjustments for rust and busy schedules.
+4. **Edge:** fair chance − (ask + Polymarket's taker fee `0.05 × p × (1 − p)`).
+   - **BUY** when the edge is ≥ 3c, the price is 20–90c, the spread is ≤ 6c, and the match hasn't started.
+   - **WATCH** when the edge is 1–3c.
+5. **Flags**, shown but never added to the edge:
+   - rust, heavy schedule, poor form
+   - news headlines (free Google News RSS) with injury or withdrawal words
+   - big price moves in the last 12 hours
+6. **After each match:** "Check results" records the winner, your profit or loss including the fee, and CLV (price at the start − your price).
 
-- Sign up at **oddspapi.io** for the free plan (250 requests a month, includes Pinnacle).
-- 1 request loads the fixture list for the next 2 days (cached for 6 hours).
-- 1 request gets odds for one match (cached for 20 minutes).
-- That's enough for about 6–7 matches a day. The sidebar shows how many requests you've used.
-- **No key?** Type decimal odds in by hand from Pinnacle, Betfair Exchange or an odds-comparison site. Typed odds cost nothing.
+## Backtest behind the settings
 
-The OddsPapi code follows their published examples: sportId 12, market 121. I couldn't test it against a live key. If odds don't appear, check the error message in the app.
+8,957 settled Polymarket matches, 15 Sep – 17 Dec 2026. Ratings were built only from earlier results.
 
-## The logic
+| Type | Market Brier | Model Brier | Model weight used |
+|---|---|---|---|
+| ATP | 0.2026 | 0.2512 | 10% |
+| WTA | 0.2075 | 0.2536 | 10% |
+| ITF | 0.1878 | 0.2278 | 10% |
+| UTR | 0.2199 | 0.2062 | 50% |
 
-| Step | Formula |
-|---|---|
-| Fair chance | `fairA = (1/oddsA) / (1/oddsA + 1/oddsB)` |
-| Polymarket taker fee per share | `0.05 × p × (1 − p)` |
-| Real cost of one share | `p + fee` |
-| Edge | `fair − real cost` |
-| **BUY** | edge ≥ 3c, price 20–90c, spread ≤ 6c, more than 5 minutes before the start |
-| **WATCH** | edge 1–3c |
+Lower Brier means more accurate predictions.
 
-Every threshold can be changed in the sidebar.
+- On ATP, WTA and ITF, the market beat the model, so expect very few BUY hints there.
+- On UTR, the model beat the market. That's promising, but it comes from only 333 matches, so paper trading has to confirm it.
 
-After each match, press **Check results and closing prices**. It records the result, your profit or loss including the fee, and **CLV** (closing line value) = price at match start − your price.
+## Streamlit Cloud storage
 
-## When to consider real money
-
-After **100+ settled paper bets**, only if:
-- average CLV is positive, **and**
-- profit is positive.
-
-Otherwise, keep paper trading or adjust the settings. This is a research tool, not financial advice. Check that Polymarket is legal where you live.
+Streamlit Cloud wipes local files when the app restarts or sleeps. The history re-downloads by itself, but your paper trades don't: use **Paper trades → Download backup (CSV)** regularly, and restore after a restart.
 
 ## Tests
 
@@ -59,3 +51,5 @@ Otherwise, keep paper trading or adjust the settings. This is a research tool, n
 pip install pytest
 pytest -q tests
 ```
+
+Research tool, not financial advice. Judge it after 100+ paper bets.

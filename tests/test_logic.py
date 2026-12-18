@@ -8,7 +8,6 @@ os.environ["TENNIS_EDGE_DB"] = os.path.join(tempfile.mkdtemp(), "t.db")
 
 import pytest  # noqa: E402
 
-import odds  # noqa: E402
 import polymarket as pm  # noqa: E402
 import store  # noqa: E402
 from edge import Settings, edge, effective_cost, fair_probs, fee_per_share, hint, margin, settle_pnl  # noqa: E402
@@ -92,27 +91,6 @@ def test_match_from_event():
     assert pm.match_from_event(closed) is None
 
 
-def test_parse_odds_prefers_pinnacle():
-    def book(a, b, **kw):
-        return {"markets": {"121": {"outcomes": {"121": {"players": {"0": {"price": a, "active": True}}},
-                                                 "122": {"players": {"0": {"price": b, "active": True}}}}}}, **kw}
-    data = {"bookmakerOdds": {"bet365": book(1.5, 2.6), "pinnacle": book(1.55, 2.55), "dead": book(1.1, 9, suspended=True)}}
-    r = odds.parse_odds(data)
-    assert r["source"] == "pinnacle" and r["odds1"] == 1.55
-    data["bookmakerOdds"].pop("pinnacle")
-    data["bookmakerOdds"]["unibet"] = book(1.6, 2.4)
-    r = odds.parse_odds(data)
-    assert r["source"].startswith("median") and r["odds1"] == pytest.approx(1.55)
-
-
-def test_find_fixture_orientation():
-    start = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
-    fx = [{"fixtureId": 9, "p1": "Zhang, Shuai", "p2": "Alexandrova, Ekaterina", "start": "2026-12-19T12:30:00Z"}]
-    f, o = odds.find_fixture(fx, "Ekaterina Alexandrova", "Shuai Zhang", start)
-    assert f["fixtureId"] == 9 and o == 1
-    assert odds.find_fixture(fx, "Ekaterina Alexandrova", "Shuai Zhang", start + timedelta(days=3)) is None
-
-
 def test_store_roundtrip_and_budget():
     store.init()
     tid = store.add_trade(condition_id="0xabc", market_slug="wta-a-b", side=0, stake=25, fill_price=0.4, fee_rate=0.05)
@@ -123,3 +101,36 @@ def test_store_roundtrip_and_budget():
     assert store.requests_this_month("oddspapi") == 1
     store.save_manual_odds("0xabc", 1.5, 2.6, "Pinnacle")
     assert store.manual_odds()["0xabc"]["odds1"] == 2.6
+
+
+import model  # noqa: E402
+
+
+def test_model_ratings_and_prediction():
+    t0 = datetime(2026, 11, 1, tzinfo=timezone.utc).timestamp()
+    rows = [(t0 + i * 86400, "Ann Strong", f"Weak {i}", 0) for i in range(8)] + \
+           [(t0 + i * 86400, f"Other {i}", "Bob Middle", 0) for i in range(8)]
+    pl = model.build(rows)
+    assert pl["ann strong"].rating > 1500 > pl["bob middle"].rating
+    start = datetime.fromtimestamp(t0 + 8 * 86400, timezone.utc)
+    p = model.predict(pl, "Ann Strong", "Bob Middle", start)
+    assert p.elo0 > 0.8 and p.n0 == 8
+    # Ann played on the previous 3 days, Bob too -> no busy adjustment; neither rusty
+    assert p.adj0 == 0
+    f = model.fair_chance(p, 0.60, "utr-games")
+    assert f == pytest.approx(0.5 * p.elo0 + 0.5 * 0.60)
+    assert model.fair_chance(p, 0.60, "atp") == pytest.approx(0.1 * p.elo0 + 0.9 * 0.60)
+    unknown = model.predict(pl, "New Player", "Bob Middle", start)
+    assert unknown.elo0 is None
+
+
+def test_model_rust_and_busy_adjustments():
+    t0 = datetime(2026, 9, 1, tzinfo=timezone.utc).timestamp()
+    rows = [(t0 + i * 3600, "Rusty Ray", f"X{i}", 0) for i in range(6)]          # all early September
+    late = t0 + 60 * 86400
+    rows += [(late - 2 * 86400 + i * 3600, "Busy Bea", f"Y{i}", 0) for i in range(6)]  # 6 matches in last 2 days
+    pl = model.build(rows)
+    p = model.predict(pl, "Rusty Ray", "Busy Bea", datetime.fromtimestamp(late, timezone.utc))
+    assert p.adj0 == pytest.approx(model.ADJ_RUSTY - model.ADJ_BUSY)
+    assert any("no match for" in f for f in p.flags)
+    assert any("matches in the last 3 days" in f for f in p.flags)

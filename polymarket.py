@@ -80,6 +80,7 @@ def match_from_event(ev: dict) -> dict | None:
         "start": parse_time(m.get("gameStartTime")) or parse_time(ev.get("startTime")),
         "ask0": ask0,
         "ask1": ask1,
+        "mid0": round((ask0 + (1 - ask1)) / 2, 4) if ask0 is not None and ask1 is not None else None,
         "spread": float(m["spread"]) if m.get("spread") not in (None, "") else None,
         "liquidity": float(m.get("liquidityNum") or 0),
         "volume": float(m.get("volumeNum") or 0),
@@ -171,3 +172,18 @@ def price_before(token_id: str, ts: datetime) -> float | None:
         return None
     pts = [p for p in r.json().get("data", []) if p.get("timestamp", 0) <= end]
     return float(pts[-1]["price"]) if pts else None
+
+
+def price_move(token_id: str, hours: int = 12) -> tuple[float | None, float | None]:
+    """(price `hours` ago, latest price) for a token, from Polymarket's price history."""
+    now = datetime.now(timezone.utc)
+    end = int(now.timestamp())
+    r = _session.get(f"{DATA}/v2/prices-history", params={
+        "token_id": token_id, "start": end - (hours + 2) * 3600, "end": end, "bucket_seconds": 1800}, timeout=TIMEOUT)
+    if not r.ok:
+        return None, None
+    pts = sorted((p["timestamp"], float(p["price"])) for p in r.json().get("data", []))
+    if not pts:
+        return None, None
+    then = [p for t, p in pts if t <= end - hours * 3600]
+    return (then[-1] if then else pts[0][1]), pts[-1][1]
